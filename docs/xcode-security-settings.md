@@ -8,7 +8,7 @@ Security build settings decisions for Boxing Day: the app and its unit-test bund
 - `com.apple.security.hardened-process` and `com.apple.security.hardened-process.enhanced-security-version-string` to `2`: In `Boxing Day/Boxing Day.entitlements`, which `CODE_SIGN_ENTITLEMENTS` points to in both of the app's configurations.
 - `com.apple.security.hardened-process.hardened-heap`: The app.
 - `com.apple.security.hardened-process.dyld-ro`: The app.
-- `com.apple.security.hardened-process.platform-restrictions-string` to `2`: The app. Sparkle talks to its Installer and Downloader XPC services and its Updater app through XPC, which these restrictions allow; Boxing Day itself uses no raw Mach IPC. Installing a real update through Sparkle is the check that would surface a problem here.
+- `com.apple.security.hardened-process.platform-restrictions-string` to `2`: The app. Sparkle talks to its Installer and Downloader XPC services and its Updater app through XPC, which these restrictions allow; Boxing Day itself uses no raw Mach IPC. Verified 2026-11-20: updating from 2026.11.06 to 2026.11.20 through Check for Updates… installed normally with these restrictions on.
 - `com.apple.security.hardened-process.checked-allocations` with `com.apple.security.hardened-process.checked-allocations.soft-mode`: Hardware memory tagging on the app. It takes effect only on Macs with an M5 chip or later. Soft mode produces simulated crash reports instead of quitting; turn soft mode off once those have been reviewed and fixed.
 - `ENABLE_HARDENED_RUNTIME`: Already on for the app before this audit. `scripts/release.sh` checks that the app and `Sparkle.framework` are signed with it.
 
