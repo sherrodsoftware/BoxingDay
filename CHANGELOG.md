@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## Boxing Day 2026.12.01
 
 - **Helper tools inside packaged apps run.** Apps downloaded in a browser carry a quarantine flag on every file inside them. Boxing Day removed it only from the app itself, so tools and helpers inside apps such as Downie's `ffmpeg` were installed still quarantined. Because a package install skips Gatekeeper's first-launch check, which would normally approve them, macOS could refuse to run them, and Downie reported "Conversion failed." Boxing Day now removes quarantine from everything in its copy of the app (never the original), so a package matches one built from an app downloaded any other way. Items that can't be written to are made writable just long enough to remove it, keeping their original permissions.
 - **Gatekeeper check.** Since a package install skips Gatekeeper, Boxing Day now asks Gatekeeper about the app before packaging and warns when it wouldn't let the app open, usually because the developer didn't notarize it.
