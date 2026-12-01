@@ -11,11 +11,18 @@ nonisolated struct PkgOptions {
 
 nonisolated struct PkgBuildResult {
     var signatureWarning: String?
+    var gatekeeperWarning: String?
 }
 
 nonisolated enum AppSignatureStatus: Equatable {
     case valid
     case unsignedOrInvalid(String)
+}
+
+/// Whether Gatekeeper would let an app open on a Mac that downloaded it.
+nonisolated enum GatekeeperAssessment: Equatable {
+    case accepted
+    case rejected(String)
 }
 
 nonisolated enum PkgBuilderError: LocalizedError {
@@ -245,6 +252,7 @@ nonisolated enum PkgBuilder {
         )
         try cancellation?.throwIfCancelled()
 
+
         // 1. Build a staging root that mirrors the install location, e.g.
         //    stagingRoot/Applications/MyApp.app
         let stagingRoot = workDir.appendingPathComponent(
@@ -265,9 +273,11 @@ nonisolated enum PkgBuilder {
         try FileManager.default.copyItem(at: appURL, to: stagedAppURL)
         try cancellation?.throwIfCancelled()
 
-        // 2a. Strip quarantine from the app bundle itself. This prevents
-        //     macOS from translocating the installed app at launch without
-        //     attempting to rewrite protected files within the bundle.
+        // 2a. Strip quarantine from the app and everything inside it. A
+        //     package install never shows Gatekeeper's first-launch prompt,
+        //     which is what would normally approve the app's contents, so any
+        //     quarantined helper, tool, or service inside it stays unapproved
+        //     and can be refused when the app runs it.
         try removeQuarantine(from: stagedAppURL, cancellation: cancellation)
         try removeFinderInfo(from: stagedAppURL, cancellation: cancellation)
 
@@ -290,6 +300,16 @@ nonisolated enum PkgBuilder {
             try cancellation?.throwIfCancelled()
             throw PkgBuilderError.stagedCodeSignatureInvalid(reason)
         }
+
+        // 2d. Packages install without Gatekeeper's first-launch check, so
+        //     make that check here, on the staged copy that's packaged.
+        //     Gatekeeper judges the code and its notarization the same with
+        //     or without quarantine. An unsigned app already gets a
+        //     signature warning instead.
+        let gatekeeper: GatekeeperAssessment = sourceSignatureStatus == .valid
+            ? gatekeeperAssessment(for: stagedAppURL, cancellation: cancellation)
+            : .accepted
+        try cancellation?.throwIfCancelled()
 
         // 3. Analyze every bundle in the staging root and explicitly disable
         //    Installer relocation. Without this metadata, macOS 26 can find
@@ -349,7 +369,24 @@ nonisolated enum PkgBuilder {
             not be verified. \(reason)
             """
         }
-        return PkgBuildResult(signatureWarning: signatureWarning)
+        let gatekeeperWarning: String?
+        switch gatekeeper {
+        case .accepted:
+            gatekeeperWarning = nil
+        case .rejected(let reason):
+            gatekeeperWarning =
+            """
+            Gatekeeper wouldn't let this app open if it were downloaded, \
+            usually because its developer didn't notarize it. The package \
+            was created, and installing it skips Gatekeeper, so the app \
+            will open anyway. Make sure you trust this app before \
+            deploying it. \(reason)
+            """
+        }
+        return PkgBuildResult(
+            signatureWarning: signatureWarning,
+            gatekeeperWarning: gatekeeperWarning
+        )
     }
 
     /// Removes Finder metadata (`com.apple.FinderInfo`) from every item in
@@ -361,31 +398,26 @@ nonisolated enum PkgBuilder {
         from appURL: URL,
         cancellation: ShellCancellation? = nil
     ) throws {
-        try ShellRunner.run(
-            "/usr/bin/xattr",
-            ["-d", "-r", "com.apple.FinderInfo", appURL.path],
+        try ExtendedAttributes.remove(
+            "com.apple.FinderInfo",
+            recursivelyFrom: appURL,
             cancellation: cancellation
         )
     }
 
-    static func quarantineRemovalArguments(for appURL: URL) -> [String] {
-        ["-d", "com.apple.quarantine", appURL.path]
-    }
-
-    private static func removeQuarantine(
+    /// Removes `com.apple.quarantine` from every item in Boxing Day's working
+    /// copy of an app. It's set when the app was downloaded in a browser and
+    /// carried over by the copy; a package built from the same app downloaded
+    /// any other way wouldn't have it. Only call this on a copy.
+    static func removeQuarantine(
         from appURL: URL,
-        cancellation: ShellCancellation?
+        cancellation: ShellCancellation? = nil
     ) throws {
-        do {
-            try ShellRunner.run(
-                "/usr/bin/xattr",
-                quarantineRemovalArguments(for: appURL),
-                cancellation: cancellation
-            )
-        } catch let ShellError.nonZeroExit(_, result)
-            where result.stderr.contains("No such xattr") {
-            // The app was not quarantined, so there is nothing to remove.
-        }
+        try ExtendedAttributes.remove(
+            "com.apple.quarantine",
+            recursivelyFrom: appURL,
+            cancellation: cancellation
+        )
     }
 
     private static func createNonRelocatableComponentPlist(
@@ -442,6 +474,34 @@ nonisolated enum PkgBuilder {
             }
 
             return updatedComponent
+        }
+    }
+
+    /// Asks Gatekeeper whether it would let the app open, as it does on
+    /// first launch of a downloaded app. It may contact Apple to look up a
+    /// notarization ticket that isn't stapled to the app.
+    static func gatekeeperAssessment(
+        for appURL: URL,
+        cancellation: ShellCancellation? = nil
+    ) -> GatekeeperAssessment {
+        do {
+            try ShellRunner.run(
+                "/usr/sbin/spctl",
+                ["--assess", "--type", "execute", "-vv", appURL.path],
+                cancellation: cancellation
+            )
+            return .accepted
+        } catch let ShellError.nonZeroExit(_, result) {
+            // spctl prints "<path>: rejected" and the reason, such as
+            // "source=Unnotarized Developer ID", on standard error.
+            let details = result.stderr
+                .split(separator: "\n")
+                .map { $0.replacingOccurrences(of: appURL.path + ": ", with: "") }
+                .joined(separator: " ")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            return .rejected(details)
+        } catch {
+            return .rejected(error.localizedDescription)
         }
     }
 

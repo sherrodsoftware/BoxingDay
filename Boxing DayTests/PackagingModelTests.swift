@@ -13,7 +13,8 @@ final class PackagingModelMenuTests: XCTestCase {
             version: "1.0",
             installLocation: "/Applications",
             fileSize: nil,
-            signatureWarning: nil
+            signatureWarning: nil,
+            gatekeeperWarning: nil
         )
     }
 

@@ -1,3 +1,4 @@
+import CoreServices
 import Foundation
 import XCTest
 @testable import Boxing_Day
@@ -81,13 +82,166 @@ final class PkgBuilderTests: XCTestCase {
         XCTAssertTrue(FileManager.default.fileExists(atPath: renamedPackage.path))
     }
 
-    func testRemovesQuarantineFromOnlyTheOuterAppBundle() {
-        let appURL = URL(fileURLWithPath: "/tmp/Example.app")
+    // MARK: - Quarantine and other attributes
 
-        XCTAssertEqual(
-            PkgBuilder.quarantineRemovalArguments(for: appURL),
-            ["-d", "com.apple.quarantine", appURL.path]
+    private let quarantine = "com.apple.quarantine"
+
+    /// Quarantines an item the way a browser download does. A hand-written
+    /// quarantine value without a matching download record can get the test
+    /// process terminated by macOS, so use the system API instead.
+    private func quarantineItem(_ url: URL) throws {
+        var url = url
+        var values = URLResourceValues()
+        values.quarantineProperties = [
+            kLSQuarantineAgentNameKey as String: "Boxing Day Tests",
+            kLSQuarantineTypeKey as String: kLSQuarantineTypeWebDownload as String
+        ]
+        try url.setResourceValues(values)
+    }
+
+    private func setAttribute(_ name: String, _ value: String, on url: URL) throws {
+        try ShellRunner.run("/usr/bin/xattr", ["-w", name, value, url.path])
+    }
+
+    private func attributes(of url: URL) throws -> String {
+        try ShellRunner.run("/usr/bin/xattr", ["-s", url.path]).stdout
+    }
+
+    func testRemovesQuarantineFromEveryItemInsideTheApp() throws {
+        let fixture = try TestWorkspace()
+        let app = try fixture.app("Downloaded.app", executable: true)
+        let tool = app.appendingPathComponent("Contents/Resources/tool")
+        try FileManager.default.createDirectory(
+            at: tool.deletingLastPathComponent(),
+            withIntermediateDirectories: true
         )
+        XCTAssertTrue(FileManager.default.createFile(atPath: tool.path, contents: Data("#!/bin/sh\n".utf8)))
+        for url in [app, app.appendingPathComponent("Contents"), tool] {
+            try quarantineItem(url)
+        }
+        try setAttribute("com.example.keep", "value", on: tool)
+
+        try PkgBuilder.removeQuarantine(from: app)
+
+        for url in [app, app.appendingPathComponent("Contents"), tool] {
+            XCTAssertFalse(try attributes(of: url).contains(quarantine), url.lastPathComponent)
+        }
+        XCTAssertTrue(try attributes(of: tool).contains("com.example.keep"), "Only quarantine is removed")
+    }
+
+    func testRemovesAttributeFromReadOnlyItemsAndRestoresTheirPermissions() throws {
+        let fixture = try TestWorkspace()
+        let app = try fixture.app("ReadOnly.app")
+        let file = app.appendingPathComponent("Contents/Resources/data")
+        try FileManager.default.createDirectory(
+            at: file.deletingLastPathComponent(),
+            withIntermediateDirectories: true
+        )
+        XCTAssertTrue(FileManager.default.createFile(atPath: file.path, contents: Data()))
+        try quarantineItem(file)
+        try FileManager.default.setAttributes([.posixPermissions: 0o444], ofItemAtPath: file.path)
+        defer {
+            try? FileManager.default.setAttributes([.posixPermissions: 0o644], ofItemAtPath: file.path)
+        }
+
+        try PkgBuilder.removeQuarantine(from: app)
+
+        XCTAssertFalse(try attributes(of: file).contains(quarantine))
+        let mode = try FileManager.default.attributesOfItem(atPath: file.path)[.posixPermissions] as? Int
+        XCTAssertEqual(mode, 0o444, "Packaged permissions must not change")
+    }
+
+    func testDoesNotFollowSymbolicLinksOutOfTheApp() throws {
+        let fixture = try TestWorkspace()
+        let app = try fixture.app("Linked.app")
+        let outside = fixture.url.appendingPathComponent("outside-file")
+        XCTAssertTrue(FileManager.default.createFile(atPath: outside.path, contents: Data()))
+        try quarantineItem(outside)
+        try FileManager.default.createSymbolicLink(
+            at: app.appendingPathComponent("Contents/link"),
+            withDestinationURL: outside
+        )
+
+        try PkgBuilder.removeQuarantine(from: app)
+
+        XCTAssertTrue(try attributes(of: outside).contains(quarantine), "Files outside the app aren't touched")
+    }
+
+    func testBuiltPackageContainsNoQuarantinedItems() throws {
+        let fixture = try TestWorkspace()
+        let app = try fixture.app("Downloaded.app", executable: true)
+        try ShellRunner.run("/usr/bin/codesign", ["--force", "--deep", "--sign", "-", app.path])
+        let tool = app.appendingPathComponent("Contents/MacOS/TestApp")
+        try quarantineItem(app)
+        try quarantineItem(tool)
+        let output = fixture.url.appendingPathComponent("Downloaded.pkg")
+
+        _ = try PkgBuilder.buildPkg(
+            appURL: app,
+            workDir: try fixture.directory("Work"),
+            outputURL: output,
+            options: PkgOptions(identifier: "com.example.Downloaded.pkg", version: "1.0")
+        )
+
+        let expanded = fixture.url.appendingPathComponent("Expanded")
+        try ShellRunner.run("/usr/sbin/pkgutil", ["--expand-full", output.path, expanded.path])
+        let payloadApp = expanded.appendingPathComponent("Payload/Applications/Downloaded.app")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: payloadApp.path))
+        let listing = try ShellRunner.run("/usr/bin/xattr", ["-r", "-s", payloadApp.path]).stdout
+        XCTAssertFalse(listing.contains(quarantine), listing)
+        XCTAssertTrue(try attributes(of: tool).contains(quarantine), "The source app isn't changed")
+    }
+
+    // MARK: - Gatekeeper
+
+    func testGatekeeperAcceptsASystemApp() {
+        XCTAssertEqual(
+            PkgBuilder.gatekeeperAssessment(for: URL(fileURLWithPath: "/System/Applications/Calculator.app")),
+            .accepted
+        )
+    }
+
+    func testGatekeeperRejectsAnAppThatIsNotNotarized() throws {
+        let fixture = try TestWorkspace()
+        let app = try fixture.app("AdHoc.app", executable: true)
+        try ShellRunner.run("/usr/bin/codesign", ["--force", "--deep", "--sign", "-", app.path])
+
+        guard case .rejected(let reason) = PkgBuilder.gatekeeperAssessment(for: app) else {
+            return XCTFail("An ad hoc signed app isn't notarized")
+        }
+        XCTAssertFalse(reason.isEmpty)
+        XCTAssertFalse(reason.contains(app.path), "The reason shouldn't repeat the path")
+    }
+
+    func testBuildWarnsWhenGatekeeperWouldRejectTheApp() throws {
+        let fixture = try TestWorkspace()
+        let app = try fixture.app("AdHoc.app", executable: true)
+        try ShellRunner.run("/usr/bin/codesign", ["--force", "--deep", "--sign", "-", app.path])
+
+        let result = try PkgBuilder.buildPkg(
+            appURL: app,
+            workDir: try fixture.directory("Work"),
+            outputURL: fixture.url.appendingPathComponent("AdHoc.pkg"),
+            options: PkgOptions(identifier: "com.example.AdHoc.pkg", version: "1.0")
+        )
+
+        XCTAssertNil(result.signatureWarning, "The signature itself is valid")
+        XCTAssertNotNil(result.gatekeeperWarning)
+    }
+
+    func testUnsignedAppGetsOnlyTheSignatureWarning() throws {
+        let fixture = try TestWorkspace()
+        let app = try fixture.app("Unsigned.app")
+
+        let result = try PkgBuilder.buildPkg(
+            appURL: app,
+            workDir: try fixture.directory("Work"),
+            outputURL: fixture.url.appendingPathComponent("Unsigned.pkg"),
+            options: PkgOptions(identifier: "com.example.Unsigned.pkg", version: "1.0")
+        )
+
+        XCTAssertNotNil(result.signatureWarning)
+        XCTAssertNil(result.gatekeeperWarning)
     }
 
     func testBuildCanBeRepeatedWithoutLeavingStagingDirectories() throws {

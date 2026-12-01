@@ -459,13 +459,10 @@ private struct CompletionCard: View {
             }
 
             if let signatureWarning = details.signatureWarning {
-                Label(
-                    signatureWarning,
-                    systemImage: "exclamationmark.triangle.fill"
-                )
-                .font(.caption)
-                .foregroundStyle(.orange)
-                .fixedSize(horizontal: false, vertical: true)
+                PackageWarning(message: signatureWarning)
+            }
+            if let gatekeeperWarning = details.gatekeeperWarning {
+                PackageWarning(message: gatekeeperWarning)
             }
 
             HStack {
@@ -485,6 +482,17 @@ private struct CompletionCard: View {
             RoundedRectangle(cornerRadius: 10)
                 .fill(Color.green.opacity(0.08))
         )
+    }
+}
+
+private struct PackageWarning: View {
+    let message: String
+
+    var body: some View {
+        Label(message, systemImage: "exclamationmark.triangle.fill")
+            .font(.caption)
+            .foregroundStyle(.orange)
+            .fixedSize(horizontal: false, vertical: true)
     }
 }
 

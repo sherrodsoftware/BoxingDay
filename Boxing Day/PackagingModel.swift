@@ -15,6 +15,7 @@ struct PackageCompletionDetails: Equatable {
     let installLocation: String
     let fileSize: Int64?
     let signatureWarning: String?
+    let gatekeeperWarning: String?
 }
 
 enum BuildStatus: Equatable {
@@ -288,7 +289,8 @@ final class PackagingModel {
                     version: options.version,
                     installLocation: options.installLocation,
                     fileSize: fileSize.map(Int64.init),
-                    signatureWarning: result.signatureWarning
+                    signatureWarning: result.signatureWarning,
+                    gatekeeperWarning: result.gatekeeperWarning
                 )
             }.value
             status = .success(details)
